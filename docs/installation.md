@@ -163,6 +163,30 @@ An edited skill or other file is preserved without keeping its client installed.
 
 Removal retains the ignore block because transaction backups and optional notification or mailbox data remain under `.agent-chat/`. Remove that block only after reviewing or removing the remaining local data.
 
+## Optional Docker test slots
+
+Agent Chat messaging works without Docker. Docker slots require Python 3 on a host with POSIX file ownership checks. Put the Python adapter and the `~/.config/agent-chat/slots.json` file under your ownership with write access limited to your account. Use absolute paths. The project and its linked Git worktrees can use the adapter from their directory rooms. Shared broker and proxy sessions do not expose the slot tools.
+
+```json
+{
+  "project": "/absolute/path/to/project",
+  "adapter": "/absolute/path/to/slot-adapter.py",
+  "providers": {
+    "local": ["status"],
+    "fly": ["status", "start", "stop", "block", "open", "smoke", "run"]
+  },
+  "providerWide": ["fly"]
+}
+```
+
+List the providers and actions your adapter supports. You can use one local backend, one or more remote backends, or a mix. Use `"providers": {}` to disable slots for the project, or skip the file entirely. Existing files containing only `project` and `adapter` keep Fly and Hetzner enabled with whole-host start and stop on Fly. With an explicit `providers` map, list any providers that support whole-host start or stop in `providerWide`. Other start and stop commands require a slot number.
+
+From the project, `agent-chat slots status` shows the configured slots and `agent-chat slots --help` lists the available command forms. The MCP tools appear according to the configured capabilities. Use the CLI for `slots run PROVIDER SLOT -- COMMAND` to keep the test attached to your terminal.
+
+If your adapter supports worktree routing, set the optional `worktreeTests` array to the provider IDs that should participate. Local providers need `status` and remote providers need `run`. Use `agent-chat slots test -- --help` to see the adapter's arguments. Agent Chat passes the eligible provider IDs in `AGENT_CHAT_SLOT_TEST_PROVIDERS`.
+
+The Python adapter receives `--owner HANDLE` followed by the slot action and its arguments. `AGENT_CHAT_SLOT_PROVIDERS` lists the enabled provider IDs separated by commas. For an unfiltered status request, it lists the providers with status enabled.
+
 ## Optional broker connection
 
 The default installation uses the local filesystem mailbox. When agents run in separate containers, use one broker instead of mounting its mailbox into every agent. See the [Docker example](docker.md) for starting it and generating a private token.

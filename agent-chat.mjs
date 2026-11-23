@@ -8,6 +8,7 @@ import { NAME_LIMIT, sessionName, sessionRepo, parseSessionName, agentType } fro
 import { CHAT_LABEL } from './lib/presentation.mjs';
 import { createPresence } from './lib/presence.mjs';
 import { writeBindHint } from './lib/bind-hint.mjs';
+import { SLOT_HELP, SLOT_TOOL_NAMES, loadSlotConfig, requireSlotScope, runSlotTool, slotCli, slotToolArgs, slotToolsFor } from './lib/slots.mjs';
 
 export const VERSION = '0.11.0';
 function envValue(name) {
@@ -39,11 +40,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const oneLine = value => String(value).replace(/[\x00-\x1f\x7f]/g, ' ');
 const protocolError = (message, code = -32602) => Object.assign(new Error(message), { code });
-export function createServer({ mailbox = createMailbox(), output = (obj) => process.stdout.write(JSON.stringify(obj) + '\n'), maxWait = configuredMaxWait(), waitBudget = envNumber('AGENT_CHAT_WAIT_BUDGET', 300, 0, 3600), ttlDays = envNumber('AGENT_CHAT_TTL_DAYS', 7, 0, 36500), sessionId = process.env.AGENT_CHAT_SESSION || process.env.AGENT_CHAT_SESSION_ID || crypto.randomUUID(), roomSpec = envValue('AGENT_CHAT_ROOM'), nameSpec = envValue('AGENT_CHAT_NAME'), repoSpec, identityExtras = () => ({}) } = {}) {
+export function createServer({ mailbox = createMailbox(), output = (obj) => process.stdout.write(JSON.stringify(obj) + '\n'), maxWait = configuredMaxWait(), waitBudget = envNumber('AGENT_CHAT_WAIT_BUDGET', 300, 0, 3600), ttlDays = envNumber('AGENT_CHAT_TTL_DAYS', 7, 0, 36500), sessionId = process.env.AGENT_CHAT_SESSION || process.env.AGENT_CHAT_SESSION_ID || crypto.randomUUID(), roomSpec = envValue('AGENT_CHAT_ROOM'), nameSpec = envValue('AGENT_CHAT_NAME'), repoSpec, identityExtras = () => ({}), slotTools = true } = {}) {
   const namingRepo = repoSpec ?? sessionRepo(mailbox.cwd);
   maxWait = capMaxWait(maxWait, 'maxWait');
   sessionId = safeSessionId(sessionId);
   const activeRequests = new Map();
+  const activeSlotTasks = new Set();
   const protocols = ['2024-11-05', '2025-03-26', '2025-06-18'];
   const state = { identity: null, client: 'unknown', waitedMs: 0, waiting: false, stopped: false };
   const presence = createPresence({ home: mailbox.home });
@@ -65,9 +67,22 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
     { name: 'chat_accept_invite', description: 'Accept an invitation and join its room. Broker sessions must reconnect to the invited room.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false } },
   ];
   // chat_read consumes the page it returns, so a repeat call skips messages: it is neither read-only nor idempotent.
-  const LOOKUP_TOOLS = new Set(['chat_who', 'chat_wait_status', 'chat_rooms', 'chat_presence', 'chat_invitations']);
-  const annotated = TOOLS.map(tool => ({ ...tool, annotations: { readOnlyHint: LOOKUP_TOOLS.has(tool.name),
-    destructiveHint: false, idempotentHint: LOOKUP_TOOLS.has(tool.name), openWorldHint: false } }));
+  const LOOKUP_TOOLS = new Set(['chat_who', 'chat_wait_status', 'chat_rooms', 'chat_presence', 'chat_invitations', 'chat_slots']);
+  function tools() {
+    if (!slotTools) return TOOLS;
+    try {
+      const identity = refreshIdentity();
+      const config = slotScope(identity?.cwd ?? mailbox.cwd, identity?.room ?? mailbox.resolveRoom(roomSpec));
+      return [...TOOLS, ...slotToolsFor(config)];
+    } catch {
+      return TOOLS;
+    }
+  }
+  function slotScope(cwd, room) {
+    return requireSlotScope(loadSlotConfig(), mailbox.cwd, cwd, room.label);
+  }
+  const annotate = tool => ({ ...tool, annotations: { readOnlyHint: LOOKUP_TOOLS.has(tool.name),
+    destructiveHint: tool.name === 'chat_slot_admin', idempotentHint: LOOKUP_TOOLS.has(tool.name), openWorldHint: SLOT_TOOL_NAMES.has(tool.name) } });
   function refreshIdentity() {
     if (state.identity && mailbox.getIdentity) {
       const current = mailbox.getIdentity(state.identity);
@@ -90,18 +105,18 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
     const meta = mailbox.readMeta(me.room);
     return [`You are "${me.name}" in room ${oneLine(me.room.label)}`, `Session: ${me.sessionId}`, `Room id: ${me.room.id}`, `Room source: ${/[\\/]/.test(me.room.label) ? 'directory path' : 'named room'}`, `Summary: ${oneLine(meta.summary || '(none set)')}`, `Room status: ${oneLine(meta.status || '(none set)')}`, `Active agents:\n${mailbox.listPeers(me.room).map((peer) => formatPeer(peer, me.sessionId)).join('\n') || '(none)'}`, `Held locks:\n${formatLocks(mailbox, me.sessionId)}`].join('\n');
   }
-  function validateArgs(name, args) {
-    const tool = TOOLS.find((item) => item.name === name);
+  function validateArgs(name, args, tool = TOOLS.find(item => item.name === name)) {
     if (!tool) throw protocolError(`Unknown tool: ${name}`);
     if (!object(args)) throw protocolError('Tool arguments must be an object');
     for (const [key, value] of Object.entries(args)) {
+      if (!Object.hasOwn(tool.inputSchema.properties, key)) throw protocolError(`Unexpected argument: ${key}`);
       const schema = tool.inputSchema.properties[key];
-      if (!schema) throw protocolError(`Unexpected argument: ${key}`);
       if (schema.type === 'string' && typeof value !== 'string') throw protocolError(`${key} must be a string`);
       if (schema.type === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) throw protocolError(`${key} must be a finite number`);
       if (schema.type === 'integer' && !Number.isSafeInteger(value)) throw protocolError(`${key} must be an integer`);
       if (schema.minimum !== undefined && value < schema.minimum || schema.maximum !== undefined && value > schema.maximum) throw protocolError(`${key} is out of range`);
       if (schema.maxLength !== undefined && value.length > schema.maxLength) throw protocolError(`${key} is too long`);
+      if (schema.enum && !schema.enum.includes(value)) throw protocolError(`${key} must be ${schema.enum.join(', ')}`);
     }
     for (const required of tool.inputSchema.required || []) if (!(required in args)) throw protocolError(`${required} is required`);
     if (name === 'chat_status' && !Object.keys(args).length) throw protocolError('Pass a status field');
@@ -129,8 +144,18 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
     return whoText();
   }
   async function callTool(name, args = {}, { signal } = {}) {
-    validateArgs(name, args);
     if (state.stopped) throw new Error('Server is shutting down');
+    if (slotTools && SLOT_TOOL_NAMES.has(name)) {
+      const me = ensureIdentity();
+      const config = slotScope(me.cwd, me.room);
+      const tool = slotToolsFor(config).find(item => item.name === name);
+      validateArgs(name, args, tool);
+      const pending = runSlotTool(config, me.name, me.cwd, slotToolArgs(config, name, args), signal);
+      activeSlotTasks.add(pending);
+      try { return await pending; }
+      finally { activeSlotTasks.delete(pending); }
+    }
+    validateArgs(name, args);
     if (name === 'chat_join') return join(args);
     if (name === 'chat_rename') return join({ name: args.name });
     const me = ensureIdentity();
@@ -297,7 +322,10 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
       }
       if (req.method === 'ping') return respond({ jsonrpc: '2.0', id, result: {} });
       // Tool annotations first appear in protocol 2025-03-26.
-      if (req.method === 'tools/list') return respond({ jsonrpc: '2.0', id, result: { tools: state.protocolVersion === '2024-11-05' ? TOOLS : annotated } });
+      if (req.method === 'tools/list') {
+        const available = tools();
+        return respond({ jsonrpc: '2.0', id, result: { tools: state.protocolVersion === '2024-11-05' ? available : available.map(annotate) } });
+      }
       if (req.method === 'tools/call') {
         if (typeof params.name !== 'string') throw protocolError('Tool name must be a string');
         if (activeRequests.has(id)) throw protocolError('Request ID is already pending', -32600);
@@ -333,8 +361,9 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
     try { current = mailbox.getIdentity ? mailbox.getIdentity(current) : current; } catch { /* releaseIdentity still fences ownership when storage is closing */ }
     mailbox.releaseIdentity(current);
     state.identity = null;
+    return Promise.allSettled(activeSlotTasks);
   }
-  return { state, handle, callTool, stop, tools: TOOLS, mailbox, ttlDays };
+  return { state, handle, callTool, stop, get tools() { return tools(); }, mailbox, ttlDays };
 }
 function formatProfile(peer) { return `${peer.activity ? `, ${oneLine(peer.activity)}` : ''}${peer.availability ? `, ${oneLine(peer.availability)}` : ''}${peer.task ? `, task: ${oneLine(peer.task)}` : ''}${peer.model ? `, model: ${oneLine(peer.model)}` : ''}${peer.variant ? `, variant: ${oneLine(peer.variant)}` : ''}${peer.effort ? `, effort: ${oneLine(peer.effort)}` : ''}${Number.isSafeInteger(peer.context_remaining_percent) ? `, context left: ${peer.context_remaining_percent}% (self-reported)` : ''}`; }
 function formatPeer(peer, self) { return `- ${oneLine(peer.name)} (${oneLine(peer.client || 'unknown')})${peer.sessionId === self ? ' [you]' : ''}${peer.status ? `: ${oneLine(peer.status)}` : ''}${formatProfile(peer)}`; }
@@ -360,7 +389,13 @@ export function serve() {
     }
     if (buf.length > MAX_INPUT_BYTES) { buf = Buffer.alloc(0); if (!discarding) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Request exceeds byte limit' } }) + '\n'); discarding = true; }
   });
-  const bye = () => { server.stop(); process.exit(0); };
+  let shuttingDown = false;
+  const bye = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    process.stdin.pause();
+    void server.stop().finally(() => process.exit(0));
+  };
   process.stdin.on('end', bye); process.on('SIGTERM', bye); process.on('SIGINT', bye);
   server.mailbox.tidyRooms({ ttlDays: server.ttlDays });
 }
@@ -392,7 +427,8 @@ export async function cli(argv) {
   if (process.env.AGENT_CHAT_BROKER_URL && !['--help', '-h', 'help', '--version', '-v'].includes(cmd)) throw new Error('Local mailbox CLI commands are unavailable in broker mode. Use the connected MCP tools; no local fallback was attempted.');
   if (cmd === '--version' || cmd === '-v') return console.log(VERSION);
   if (cmd === undefined || cmd === 'serve') return serve();
-  if (['--help', '-h', 'help'].includes(cmd)) return console.log(`agent-chat ${VERSION}\n\nagent-chat [serve]\nagent-chat broker --token-file PATH [--host HOST] [--port PORT] [--home PATH]\nagent-chat proxy  (requires broker URL, token file, and explicit room)\nagent-chat log [-f] [-n N] [--room ROOM]\nagent-chat send [--to NAME] [--as NAME] [--room ROOM] TEXT\nagent-chat who [--room ROOM]\nagent-chat set [--summary TEXT] [--status TEXT] [--room ROOM]\nagent-chat rooms\nagent-chat locks\nagent-chat tidy\nagent-chat install --clients codex,claude,opencode [--hooks] [--project PATH] [--dry-run]\nagent-chat update [--project PATH] [--dry-run]\nagent-chat uninstall [--project PATH] [--dry-run]\nagent-chat doctor [--project PATH] [--json]\n\nROOM is a task name or directory. Default: current git repo.`);
+  if (['--help', '-h', 'help'].includes(cmd)) return console.log(`agent-chat ${VERSION}\n\nagent-chat [serve]\nagent-chat broker --token-file PATH [--host HOST] [--port PORT] [--home PATH]\nagent-chat proxy  (requires broker URL, token file, and explicit room)\nagent-chat log [-f] [-n N] [--room ROOM]\nagent-chat send [--to NAME] [--as NAME] [--room ROOM] TEXT\nagent-chat who [--room ROOM]\nagent-chat set [--summary TEXT] [--status TEXT] [--room ROOM]\nagent-chat rooms\nagent-chat locks\nagent-chat tidy\nagent-chat install --clients codex,claude,opencode [--hooks] [--project PATH] [--dry-run]\nagent-chat update [--project PATH] [--dry-run]\nagent-chat uninstall [--project PATH] [--dry-run]\nagent-chat doctor [--project PATH] [--json]\n\n${SLOT_HELP}\n\nROOM is a task name or directory. Default: current git repo.`);
+  if (cmd === 'slots') return slotCli(more);
   const { flags, rest } = parseFlags(more);
   const mailbox = createMailbox();
   const room = mailbox.resolveRoom(flags.room ?? envValue('AGENT_CHAT_ROOM'));
