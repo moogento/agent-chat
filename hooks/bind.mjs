@@ -54,7 +54,7 @@ if (invokedScript === fileURLToPath(import.meta.url)) {
       ...(flags['--broker-url'] === undefined ? {} : { brokerUrl: flags['--broker-url'] }) } });
     console.log(`Bound ${binding.client} host session to mailbox session ${binding.mailboxSessionId}.`);
   } catch (error) {
-    console.error(`${error.message}\nUsage: node hooks/bind.mjs --config /absolute/notifications.json --client codex|claude-code|opencode --host-session HOST_ID --cwd /absolute/worktree --room ROOM --session MAILBOX_SESSION [--broker-url URL]`);
+    console.error(`${error.message}\nUsage: node hooks/bind.mjs --config /absolute/notifications.json --client codex|claude-code|opencode|antigravity --host-session HOST_ID --cwd /absolute/worktree --room ROOM --session MAILBOX_SESSION [--broker-url URL]`);
     process.exitCode = 1;
   }
 }
