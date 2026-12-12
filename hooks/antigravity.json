@@ -1,0 +1,49 @@
+{
+  "agent-chat": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "agent-chat hook antigravity",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_tool|mcp_.*agent-chat.*|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-chat hook antigravity",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_tool|mcp_.*agent-chat.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-chat hook antigravity",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "agent-chat hook antigravity",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "agent-chat hook antigravity",
+        "timeout": 540
+      }
+    ]
+  }
+}

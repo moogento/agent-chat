@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { createMailbox, safeSessionId } from '../lib/mailbox.mjs';
 import { CHAT_LABEL, IDLE_WATCH_HOOK_SECONDS } from '../lib/presentation.mjs';
 
-export const CLIENTS = new Set(['codex', 'claude-code', 'opencode']);
+export const CLIENTS = new Set(['codex', 'claude-code', 'opencode', 'antigravity']);
 export const COMMAND_EVENTS = new Set(['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionEnd', 'PostModelSwitch']);
 export const NOTIFICATION_LIMITS = Object.freeze({ bindings: 100, configBytes: 64 * 1024,
   warningBindings: 90, warningBytes: Math.floor(64 * 1024 * 0.9), refreshMs: 60 * 60 * 1000 });
@@ -100,7 +100,7 @@ function brokerUrl(value) {
 }
 
 function validateStoredBinding(binding) {
-  if (!binding || !CLIENTS.has(binding.client)) throw new Error('client must be codex, claude-code, or opencode');
+  if (!binding || !CLIENTS.has(binding.client)) throw new Error('client must be codex, claude-code, opencode, or antigravity');
   if (typeof binding.hostSessionId !== 'string' || !binding.hostSessionId.trim() || binding.hostSessionId.length > 256) {
     throw new Error('hostSessionId is required (maximum 256 characters)');
   }

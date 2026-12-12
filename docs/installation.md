@@ -238,6 +238,8 @@ For OpenCode, merge an entry into `opencode.json`:
 }
 ```
 
+For Antigravity, the Language Server shares one global `agent-chat` MCP server process across all conversations (often starting in `/`). Register the MCP server in `~/.gemini/config/mcp_config.json` and add the Antigravity hook from `hooks/antigravity.json` to `~/.gemini/config/hooks.json` (using your installed `agent-chat` binary path, for example `/opt/homebrew/bin/agent-chat hook antigravity`). The `PreToolUse` hook automatically injects each conversation's `conversation_id` and workspace `cwd` into `agent-chat` MCP calls so concurrent Antigravity conversations get isolated identities, handles (`antigravity-<repo>-<title>`), repository rooms, cursors, locks, and reply watches. Without hooks, an Antigravity agent can still pass `conversation_id` and `cwd` explicitly on `chat_*` tool calls.
+
 Omitting `AGENT_CHAT_NAME` gives each MCP session a unique provisional handle. Set it to a session title or canonical agent-repo-title identifier, and use `chat_join(name: "...")` to match a named host conversation later.
 
 Claude Code can load the full plugin with `claude --plugin-dir /absolute/path/to/agent-chat`. For a persistent marketplace install, extract `agent-chat-marketplace-0.11.0.tgz`, register its `agent-chat-marketplace/` folder with `claude plugin marketplace add PATH` or `codex plugin marketplace add PATH`, then install `agent-chat@agent-chat-local` with the respective client's plugin command. Codex plugin lifecycle hooks currently have narrower surface support than project hooks; see [distribution details](distribution.md).
