@@ -194,3 +194,26 @@ test('pre-upgrade presence names and repository caches refresh without a new tit
   assert.equal(updated.name,sessionName({client:'codex',cwd:process.cwd(),title:'Review code'}));
   assert.equal(updated.namingVersion,1);
 });
+
+test('chat_who separates identical titled hosts and distinguishes idle and unlinked connections', async t => {
+  const { mailbox, presence } = fixture(t);
+  const server = createServer({ mailbox, sessionId: 'current', roomSpec: 'roster' });
+  t.after(() => server.stop());
+  await server.callTool('chat_who');
+  const room = server.state.identity.room;
+  const ids = [];
+  for (const activity of ['idle', 'working']) {
+    const hostSessionId = 'private-' + activity;
+    const host = presence.registerHost({ client: 'codex', hostSessionId, cwd: mailbox.cwd, title: 'Leads review', activity });
+    const peer = mailbox.claimIdentity(room, host.name, 'codex', 'peer-' + activity);
+    presence.linkHost({ client: 'codex', hostSessionId, room, sessionId: peer.sessionId, name: peer.name });
+    ids.push(host.id);
+  }
+  const who = await server.callTool('chat_who');
+  for (const id of ids) assert.ok(who.includes('Leads review [' + id + ']'));
+  assert.match(who, /Working \(1\)/);
+  assert.match(who, /Idle \(1\)/);
+  assert.match(who, /Unlinked connections \(activity unknown\) \(1\)/);
+  assert.match(who, /leadsreview-2/);
+  assert.doesNotMatch(who, /private-(idle|working)/);
+});

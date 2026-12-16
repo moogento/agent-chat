@@ -103,7 +103,22 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
   function whoText() {
     const me = state.identity;
     const meta = mailbox.readMeta(me.room);
-    return [`You are "${me.name}" in room ${oneLine(me.room.label)}`, `Session: ${me.sessionId}`, `Room id: ${me.room.id}`, `Room source: ${/[\\/]/.test(me.room.label) ? 'directory path' : 'named room'}`, `Summary: ${oneLine(meta.summary || '(none set)')}`, `Room status: ${oneLine(meta.status || '(none set)')}`, `Active agents:\n${mailbox.listPeers(me.room).map((peer) => formatPeer(peer, me.sessionId)).join('\n') || '(none)'}`, `Held locks:\n${formatLocks(mailbox, me.sessionId)}`].join('\n');
+    const peers = mailbox.listPeers(me.room);
+    let roster;
+    try { roster = presence.roomRoster(me.room, peers); }
+    catch { roster = peers.map(peer => ({ ...peer, presenceId: presence.peerId(me.room.id, peer.sessionId) })); }
+    const groups = new Map();
+    for (const peer of roster) {
+      const group = !peer.linked ? 'Unlinked connections (activity unknown)' :
+        peer.activity === 'working' ? 'Working' : peer.activity === 'idle' ? 'Idle' : 'Linked (activity unknown)';
+      const entries = groups.get(group) || [];
+      const title = peer.title || peer.task || (peer.name.includes('-untitled-') ? 'Session ' + peer.presenceId.slice(-8) : peer.name);
+      const label = title === peer.name || title === peer.task ? '' : ' · ' + oneLine(title);
+      entries.push(formatPeer({ ...peer, activity: undefined }, me.sessionId) + label + ` [${peer.presenceId}]`);
+      groups.set(group, entries);
+    }
+    const list = [...groups].map(([name, items]) => name + ' (' + items.length + ')\n' + items.join('\n')).join('\n');
+    return [`You are "${me.name}" in room ${oneLine(me.room.label)}`, `Session: ${me.sessionId}`, `Room id: ${me.room.id}`, `Room source: ${/[\\/]/.test(me.room.label) ? 'directory path' : 'named room'}`, `Summary: ${oneLine(meta.summary || '(none set)')}`, `Room status: ${oneLine(meta.status || '(none set)')}`, `Room connections:\n${list || '(none)'}`, `Held locks:\n${formatLocks(mailbox, me.sessionId)}`].join('\n');
   }
   function validateArgs(name, args, tool = TOOLS.find(item => item.name === name)) {
     if (!tool) throw protocolError(`Unknown tool: ${name}`);

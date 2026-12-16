@@ -32,7 +32,7 @@ function notificationPeers(mailbox, room, sessionId) {
   const peers = mailbox.listPeers(room).filter(peer => peer.sessionId === sessionId);
   return peers.length ? peers : mailbox.listPeers(room, { includeStale: true }).filter(peer => peer.persistent && peer.sessionId === sessionId);
 }
-const TITLE_SOURCES = new Set(['claude-code:session_title', 'opencode:session.created', 'opencode:session.updated']);
+const TITLE_SOURCES = new Set(['codex:thread.name', 'claude-code:session_title', 'opencode:session.created', 'opencode:session.updated']);
 
 export function supportedSessionTitle(value) {
   return typeof value === 'string' && value.trim() && !['.', '..'].includes(value.trim()) && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value)
@@ -461,7 +461,9 @@ export async function syncBoundSessionTitle({ client, hostSessionId, cwd, sessio
       client: peer.client, cwd: binding.cwd, titleSource });
     if (!peer) return { synced: false, reason: 'wrong-local-identity' };
   }
-  if (binding.sessionTitle !== sessionTitle || binding.titleSource !== titleSource) {
+  // Keep the shared config readable by older hook installations. Codex
+  // title metadata lives on the local peer and in the presence registry.
+  if (client !== 'codex' && (binding.sessionTitle !== sessionTitle || binding.titleSource !== titleSource)) {
     const { bindNotification } = await import('./bind.mjs');
     bindNotification({ configFile: env.AGENT_CHAT_NOTIFY_CONFIG,
       binding: { ...binding, sessionTitle: sessionTitle.trim(), titleSource } });
@@ -723,7 +725,7 @@ export async function autoBindCommand({ client, payload, env = process.env, mail
 
 export async function runCommandHook({ client, payload, env = process.env, mailbox, remoteInspector, write = value => process.stdout.write(value),
   stopWaitOptions = {}, mode, wakeWrite = value => new Promise(resolve => process.stderr.write(value, () => resolve())), idleWatchOptions = {},
-  codexWake }) {
+  codexWake, readCodexTitle }) {
   const identity = commandIdentity(client, payload, env);
   if (!identity) return { delivered: false, reason: 'unsupported-event' };
   if (['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'SessionEnd'].includes(payload.hook_event_name)) {
@@ -807,12 +809,27 @@ export async function runCommandHook({ client, payload, env = process.env, mailb
     else throw error;
   }
   let title = commandSessionTitle(client, payload);
-  if (!title && client === 'claude-code' && payload.hook_event_name === 'PostToolUse'
-    && /__(chat_join|chat_rename|chat_who|chat_accept_invite)$/.test(payload.tool_name || '')
-    && env.AGENT_CHAT_NOTIFY_CONFIG && !env.AGENT_CHAT_BROKER_URL) {
-    const { createPresence } = await import('../lib/presence.mjs');
-    const known = createPresence({ home: mailbox?.home || env.AGENT_CHAT_HOME || path.join(os.homedir(), '.agent-chat') }).getHost(identity);
-    if (known?.cwd === path.resolve(identity.cwd) && supportedSessionTitle(known.title)) title = { sessionTitle: known.title, titleSource: 'claude-code:session_title' };
+  // Child hooks have already been excluded by commandIdentity. Never
+  // attach a title to another connection by working directory or order.
+  const localTitles = env.AGENT_CHAT_NOTIFY_CONFIG && !env.AGENT_CHAT_BROKER_URL && !env.AGENT_CHAT_BROKER_TOKEN_FILE;
+  const identityCall = payload.hook_event_name === 'PostToolUse'
+    && /__(chat_join|chat_rename|chat_who|chat_accept_invite)$/.test(payload.tool_name || '');
+  const codexTitles = client === 'codex' && env.AGENT_CHAT_CODEX_TITLES !== '0';
+  if (localTitles && !bindingFailure && (codexTitles || client === 'claude-code')) {
+    try {
+      if (codexTitles && (identityCall || ['SessionStart', 'UserPromptSubmit'].includes(payload.hook_event_name))) {
+        const lookup = readCodexTitle || (await import('./codex-title.mjs')).codexThreadTitle;
+        const name = supportedSessionTitle(await lookup(identity.hostSessionId, { env }));
+        if (name) title = { sessionTitle: name, titleSource: 'codex:thread.name' };
+      }
+      if (!title && identityCall) {
+        const { createPresence } = await import('../lib/presence.mjs');
+        const known = createPresence({ home: mailbox?.home || env.AGENT_CHAT_HOME || path.join(os.homedir(), '.agent-chat') }).getHost(identity);
+        if (known?.cwd === path.resolve(identity.cwd) && supportedSessionTitle(known.title)) {
+          title = { sessionTitle: known.title, titleSource: codexTitles ? 'codex:thread.name' : 'claude-code:session_title' };
+        }
+      }
+    } catch { /* Discovery failures must not block inbox delivery. */ }
   }
   if (title) {
     try { await syncBoundSessionTitle({ ...identity, ...title, env, mailbox, remoteInspector }); }
@@ -820,7 +837,7 @@ export async function runCommandHook({ client, payload, env = process.env, mailb
   }
   const startupHint = payload.hook_event_name === 'SessionStart' && env.AGENT_CHAT_NOTIFY_AUTO_BIND === '1'
     && ['startup', 'resume', 'clear', undefined].includes(payload.source)
-    ? `${CHAT_LABEL}: Call chat_who once to link your joined MCP peer to this host session. If you can see a host title, register it with chat_rename(name: ...), which adds the agent-repo prefix. Refer to sessions by their full agent-repo-title handle; do not guess a hidden title.` : '';
+    ? `${CHAT_LABEL}: Call chat_who once to link your joined MCP peer to this host session. If your visible host title is missing, register it with chat_rename(name: ...), which adds the agent-repo prefix. Refer to sessions by their full agent-repo-title handle; do not guess a hidden title.` : '';
   const deliver = async notice => {
     await write(JSON.stringify({ hookSpecificOutput: { hookEventName: payload.hook_event_name,
       additionalContext: [startupHint, notice].filter(Boolean).join('\n') } }) + '\n');

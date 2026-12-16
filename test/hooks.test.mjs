@@ -1217,3 +1217,62 @@ test('Codex Stop continues the turn with a directed notice when mid-turn notices
   fs.writeFileSync(transcript, JSON.stringify({ type: 'session_meta', payload: { model_provider: 'openai' } }) + '\n');
   assert.deepEqual(await stop('gpt-6.1-sol'), {});
 });
+
+test('Codex metadata titles follow one bound host and never transfer a parent identity to an agent', async t => {
+  const f = fixture(t);
+  const presence = createPresence({ home: f.home });
+  const sibling = f.mailbox.claimIdentity(f.room, 'sibling', 'codex', crypto.randomUUID());
+  let name = 'Validate leads', calls = 0;
+  const run = (event, extra = {}, env = f.env) => runCommandHook({
+    client: 'codex', payload: { session_id: f.binding.hostSessionId, cwd: f.cwd, hook_event_name: event,
+      session_title: 'ignore', prompt: 'private', ...extra },
+    env, mailbox: f.mailbox, write: () => {}, readCodexTitle: async id => {
+      calls++;
+      assert.equal(id, f.binding.hostSessionId);
+      return name;
+    }
+  });
+  const current = () => f.mailbox.listPeers(f.room).find(peer => peer.sessionId === f.peer.sessionId);
+  await run('UserPromptSubmit');
+  assert.equal(current().name, 'codex-worktree-validateleads');
+  assert.equal(current().titleSource, 'codex:thread.name');
+  assert.equal(presence.getHost(f.binding).title, name);
+  assert.equal(readConfig(f.configFile).bindings[0].titleSource, undefined);
+  const prior = current().name;
+  name = 'Review pipeline';
+  await run('UserPromptSubmit', { agent_id: 'child' });
+  await run('PostToolUse', { tool_name: 'unrelated' });
+  await run('SessionStart', {}, { ...f.env, AGENT_CHAT_CODEX_TITLES: '0' });
+  assert.equal(calls, 1);
+  assert.equal(current().name, prior);
+  await run('PostToolUse', { tool_name: 'mcp__agent_chat__chat_who' });
+  assert.equal(current().name, 'codex-worktree-reviewpipeline');
+  assert.equal(f.mailbox.resolveRecipient(f.room, prior).sessionId, f.peer.sessionId);
+  assert.equal(f.mailbox.listPeers(f.room).find(peer => peer.sessionId === sibling.sessionId).name, sibling.name);
+  name = 'bad\nname';
+  await run('UserPromptSubmit');
+  assert.equal(current().name, 'codex-worktree-reviewpipeline');
+  f.mailbox.claimIdentity(f.room, 'codex-worktree-manual', 'codex', f.peer.sessionId, { nameSource: 'explicit' });
+  name = 'New visible title';
+  await run('UserPromptSubmit');
+  assert.equal(current().name, 'codex-worktree-manual');
+  assert.equal(current().sessionTitle, name);
+});
+
+test('Codex uses only the same provisional host title on first exact binding when the lookup is offline', async t => {
+  const f = fixture(t);
+  fs.rmSync(f.configFile);
+  const tool = 'mcp__agent_chat__chat_who';
+  const env = { ...f.env, AGENT_CHAT_NOTIFY_AUTO_BIND: '1', AGENT_CHAT_NOTIFY_IDENTITY_TOOLS: tool };
+  const hook = { client: 'codex', mailbox: f.mailbox, write: () => {}, env };
+  const host = { session_id: f.binding.hostSessionId, cwd: f.cwd };
+  await runCommandHook({ ...hook, payload: { ...host, hook_event_name: 'SessionStart' }, readCodexTitle: async () => 'First capture' });
+  await runCommandHook({ ...hook, payload: { ...host, session_id: 'elsewhere', hook_event_name: 'SessionStart' },
+    readCodexTitle: async () => 'Other project' });
+  await runCommandHook({ ...hook, payload: { ...host, hook_event_name: 'PostToolUse', tool_name: tool,
+    tool_response: { structuredContent: { agentChatIdentity: { version: 1, sessionId: f.peer.sessionId,
+      cwd: f.cwd, room: f.room.id, name: f.peer.name } } } }, readCodexTitle: async () => null });
+  const saved = f.mailbox.listPeers(f.room).find(peer => peer.sessionId === f.peer.sessionId);
+  assert.equal(saved.name, 'codex-worktree-firstcapture');
+  assert.equal(saved.sessionTitle, 'First capture');
+});
