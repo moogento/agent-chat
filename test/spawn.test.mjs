@@ -457,3 +457,45 @@ test('CLI spawn and spawns commands work end-to-end', async () => {
   assert.equal(inspected.status, 0, inspected.stderr || inspected.stdout);
   assert.match(inspected.stdout, /cli-spawn-ok/);
 });
+
+test('spawned workers do not inherit parent AGENT_CHAT_SESSION or AGENT_CHAT_SESSION_ID', async () => {
+  const base = mktemp();
+  const home = path.join(base, 'mailbox');
+  const workdir = path.join(base, 'repo');
+  fs.mkdirSync(workdir, { recursive: true });
+
+  const envCheckBin = makeFakeBin(base, 'env-check-agy', `
+    process.stdout.write(JSON.stringify({
+      session: process.env.AGENT_CHAT_SESSION ?? null,
+      sessionId: process.env.AGENT_CHAT_SESSION_ID ?? null,
+      spawnId: process.env.AGENT_CHAT_SPAWN_ID ?? null,
+    }) + '\\n');
+  `);
+
+  const mailbox = createMailbox({ home, cwd: workdir });
+  const room = mailbox.resolveRoom('env-isolation-room');
+  const requester = mailbox.claimIdentity(room, 'codex-repo-lead', 'codex', 'parent-session-fixed');
+
+  const { record } = launchSpawn({
+    mailbox,
+    requester,
+    app: 'antigravity',
+    prompt: 'Check env',
+    env: {
+      ...process.env,
+      AGENT_CHAT_SESSION: 'parent-session-fixed',
+      AGENT_CHAT_SESSION_ID: 'parent-session-fixed',
+      AGENT_CHAT_SPAWN_ANTIGRAVITY_BIN: envCheckBin,
+    },
+  });
+
+  const done = await waitFor(() => {
+    const r = readSpawnRecord(home, record.id);
+    return r && r.status !== 'running' ? r : null;
+  });
+  assert.equal(done.status, 'completed');
+  const parsed = JSON.parse(fs.readFileSync(done.logFile, 'utf8').trim());
+  assert.equal(parsed.session, null);
+  assert.equal(parsed.sessionId, null);
+  assert.equal(parsed.spawnId, record.id);
+});
