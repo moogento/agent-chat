@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServer } from '../agent-chat.mjs';
 import { createMailbox } from '../lib/mailbox.mjs';
 import {
@@ -30,6 +30,13 @@ function mktemp(prefix = 'agent-chat-spawn-') {
 }
 
 function makeFakeBin(dir, name, jsBody) {
+  if (process.platform === 'win32') {
+    const script = path.join(dir, `${name}.mjs`);
+    const cmd = path.join(dir, `${name}.cmd`);
+    fs.writeFileSync(script, `${jsBody}\n`);
+    fs.writeFileSync(cmd, `@"${process.execPath}" "${script}" %*\r\n`);
+    return cmd;
+  }
   const file = path.join(dir, name);
   fs.writeFileSync(file, `#!${process.execPath}\n${jsBody}\n`, { mode: 0o755 });
   return file;
@@ -291,7 +298,7 @@ test('worker direct chat_send with spawnId avoids duplicate runner completion me
 
   const mailboxPath = path.join(root, 'lib', 'mailbox.mjs');
   const fakeWorker = makeFakeBin(base, 'fake-worker', `
-    import(${JSON.stringify(`file://${mailboxPath}`)}).then(({ createMailbox }) => {
+    import(${JSON.stringify(pathToFileURL(mailboxPath).href)}).then(({ createMailbox }) => {
       const mb = createMailbox({ home: process.env.AGENT_CHAT_HOME, cwd: process.cwd() });
       const room = mb.resolveRoom(process.env.AGENT_CHAT_ROOM);
       mb.appendMessage(
