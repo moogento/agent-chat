@@ -10,6 +10,7 @@ import { CHAT_LABEL } from './lib/presentation.mjs';
 import { createPresence } from './lib/presence.mjs';
 import { writeBindHint } from './lib/bind-hint.mjs';
 import { SLOT_HELP, SLOT_TOOL_NAMES, loadSlotConfig, requireSlotScope, runSlotTool, slotCli, slotToolArgs, slotToolsFor } from './lib/slots.mjs';
+import { SPAWN_HELP, SPAWN_LIMITS, SPAWN_STATUSES, SPAWN_TOOL_NAMES, formatSpawnSummary, launchSpawn, listSpawns, normalizeApp, safeSpawnId, spawnToolsFor, stopSpawn } from './lib/spawn.mjs';
 
 export const VERSION = '0.11.0';
 function envValue(name) {
@@ -59,7 +60,7 @@ function resolveScopedCwd(value) {
   try { return fs.statSync(resolved).isDirectory() ? fs.realpathSync.native(resolved) : resolved; }
   catch { return resolved; }
 }
-export function createServer({ mailbox = createMailbox(), output = (obj) => process.stdout.write(JSON.stringify(obj) + '\n'), maxWait = configuredMaxWait(), waitBudget = envNumber('AGENT_CHAT_WAIT_BUDGET', 300, 0, 3600), ttlDays = envNumber('AGENT_CHAT_TTL_DAYS', 7, 0, 36500), sessionId = process.env.AGENT_CHAT_SESSION || process.env.AGENT_CHAT_SESSION_ID || crypto.randomUUID(), roomSpec = envValue('AGENT_CHAT_ROOM'), nameSpec = envValue('AGENT_CHAT_NAME'), repoSpec, identityExtras = () => ({}), slotTools = true, multiSession = true } = {}) {
+export function createServer({ mailbox = createMailbox(), output = (obj) => process.stdout.write(JSON.stringify(obj) + '\n'), maxWait = configuredMaxWait(), waitBudget = envNumber('AGENT_CHAT_WAIT_BUDGET', 300, 0, 3600), ttlDays = envNumber('AGENT_CHAT_TTL_DAYS', 7, 0, 36500), sessionId = process.env.AGENT_CHAT_SESSION || process.env.AGENT_CHAT_SESSION_ID || crypto.randomUUID(), roomSpec = envValue('AGENT_CHAT_ROOM'), nameSpec = envValue('AGENT_CHAT_NAME'), repoSpec, identityExtras = () => ({}), slotTools = true, spawnTools = !process.env.AGENT_CHAT_BROKER_URL, multiSession = true } = {}) {
   const namingRepo = repoSpec ?? sessionRepo(mailbox.cwd);
   maxWait = capMaxWait(maxWait, 'maxWait');
   sessionId = safeSessionId(sessionId);
@@ -97,18 +98,19 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
     { name: 'chat_accept_invite', description: 'Accept an invitation and join its room. Broker sessions must reconnect to the invited room.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false } },
   ];
   // chat_read consumes the page it returns, so a repeat call skips messages: it is neither read-only nor idempotent.
-  const LOOKUP_TOOLS = new Set(['chat_who', 'chat_wait_status', 'chat_rooms', 'chat_presence', 'chat_invitations', 'chat_slots']);
+  const LOOKUP_TOOLS = new Set(['chat_who', 'chat_wait_status', 'chat_rooms', 'chat_presence', 'chat_invitations', 'chat_slots', 'chat_spawns']);
   const withContextSchema = tool => !multiSession ? tool : {
     ...tool,
     inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties, ...CONTEXT_PROPERTIES } },
   };
   function tools() {
     let list = TOOLS;
+    if (spawnTools) list = [...list, ...spawnToolsFor()];
     if (slotTools) {
       try {
         const identity = refreshIdentity(defaultSession);
         const config = slotScope(identity?.cwd ?? defaultSession.cwd, identity?.room ?? defaultRoom(defaultSession), defaultSession.cwd);
-        list = [...TOOLS, ...slotToolsFor(config)];
+        list = [...list, ...slotToolsFor(config)];
       } catch { /* slot tools stay omitted outside the configured project */ }
     }
     return multiSession ? list.map(withContextSchema) : list;
@@ -117,7 +119,7 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
     return requireSlotScope(loadSlotConfig(), baseCwd, cwd, room.label);
   }
   const annotate = tool => ({ ...tool, annotations: { readOnlyHint: LOOKUP_TOOLS.has(tool.name),
-    destructiveHint: tool.name === 'chat_slot_admin', idempotentHint: LOOKUP_TOOLS.has(tool.name), openWorldHint: SLOT_TOOL_NAMES.has(tool.name) } });
+    destructiveHint: tool.name === 'chat_slot_admin' || tool.name === 'chat_spawn_stop', idempotentHint: LOOKUP_TOOLS.has(tool.name), openWorldHint: SLOT_TOOL_NAMES.has(tool.name) || tool.name === 'chat_spawn' || tool.name === 'chat_spawn_stop' } });
   function defaultRoom(session = defaultSession) {
     if (roomSpec !== undefined) return mailbox.resolveRoom(roomSpec);
     return session.cwd !== mailbox.cwd ? mailbox.resolveRoom(session.cwd) : mailbox.resolveRoom();
@@ -261,6 +263,7 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
       if (!Object.hasOwn(schemaTool.inputSchema.properties, key)) throw protocolError(`Unexpected argument: ${key}`);
       const schema = schemaTool.inputSchema.properties[key];
       if (schema.type === 'string' && typeof value !== 'string') throw protocolError(`${key} must be a string`);
+      if (schema.type === 'boolean' && typeof value !== 'boolean') throw protocolError(`${key} must be a boolean`);
       if (schema.type === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) throw protocolError(`${key} must be a finite number`);
       if (schema.type === 'integer' && !Number.isSafeInteger(value)) throw protocolError(`${key} must be an integer`);
       if (schema.minimum !== undefined && value < schema.minimum || schema.maximum !== undefined && value > schema.maximum) throw protocolError(`${key} is out of range`);
@@ -311,6 +314,55 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
       activeSlotTasks.add(pending);
       try { return await pending; }
       finally { activeSlotTasks.delete(pending); }
+    }
+    if (spawnTools && SPAWN_TOOL_NAMES.has(name)) {
+      if (!object(args)) throw protocolError('Tool arguments must be an object');
+      const tool = spawnToolsFor().find(item => item.name === name);
+      validateArgs(name, args, tool);
+      const context = extractContext(args, meta);
+      const session = sessionFor(context);
+      onSession?.(session);
+      const me = ensureIdentity(session);
+      const toolArgs = stripContextArgs(args);
+      if (name === 'chat_spawn') {
+        const { record } = launchSpawn({
+          mailbox,
+          requester: me,
+          app: toolArgs.app,
+          prompt: toolArgs.prompt,
+          title: toolArgs.title,
+          model: toolArgs.model,
+          effort: toolArgs.effort,
+          mode: toolArgs.mode,
+          workdir: toolArgs.workdir,
+          room: toolArgs.room,
+          reportBack: toolArgs.report_back !== false,
+        });
+        const lines = [
+          `Spawned ${record.id} in ${record.app} (status: ${record.status}).`,
+          formatSpawnSummary(record),
+          record.reportBack
+            ? `The session was instructed to join room "${oneLine(record.room.label)}" and report back to "${oneLine(me.name)}" when done. Check progress with chat_spawns(spawn_id: "${record.id}") or read replies with chat_read.`
+            : `Check progress with chat_spawns(spawn_id: "${record.id}").`,
+        ];
+        return lines.join('\n');
+      }
+      if (name === 'chat_spawns') {
+        if (toolArgs.spawn_id !== undefined) {
+          const id = safeSpawnId(toolArgs.spawn_id);
+          const record = listSpawns(mailbox.home).find(item => item.id === id);
+          if (!record) throw new Error(`Spawn not found: ${id}`);
+          return formatSpawnSummary(record, { includeLog: true, tailLines: toolArgs.tail_lines ?? SPAWN_LIMITS.defaultTailLines });
+        }
+        const records = listSpawns(mailbox.home, { app: toolArgs.app, status: toolArgs.status });
+        return records.length ? records.map(item => formatSpawnSummary(item)).join('\n') : 'No spawned sessions found.';
+      }
+      if (name === 'chat_spawn_stop') {
+        const result = stopSpawn(mailbox.home, toolArgs.spawn_id, { stoppedBy: me.name });
+        return result.stopped
+          ? `Stopped ${result.record.id} (${result.record.app}).`
+          : `${result.record.id} is already ${result.record.status}.`;
+      }
     }
     validateArgs(name, args);
     const context = extractContext(args, meta);
@@ -579,6 +631,69 @@ function parseFlags(argv) {
   }
   return { flags, rest };
 }
+function spawnCli(cmd, argv) {
+  if (argv.some(arg => ['--help', '-h'].includes(arg))) return console.log(SPAWN_HELP);
+  const mailbox = createMailbox();
+  if (cmd === 'spawn-stop') {
+    const id = argv[0];
+    if (!id || argv.length > 1) throw new Error('Usage: agent-chat spawn-stop ID');
+    const result = stopSpawn(mailbox.home, id, { stoppedBy: 'human' });
+    return console.log(result.stopped ? `Stopped ${result.record.id} (${result.record.app}).` : `${result.record.id} is already ${result.record.status}.`);
+  }
+  if (cmd === 'spawns') {
+    const opts = {};
+    for (let i = 0; i < argv.length; i++) {
+      const arg = argv[i];
+      if (['--id', '--app', '--status', '--tail'].includes(arg)) {
+        if (argv[i + 1] === undefined) throw new Error(`Missing value for ${arg}`);
+        opts[arg.slice(2)] = argv[++i];
+      } else throw new Error(`Unknown option: ${arg}`);
+    }
+    if (opts.id) {
+      const id = safeSpawnId(opts.id);
+      const record = listSpawns(mailbox.home).find(item => item.id === id);
+      if (!record) throw new Error(`Spawn not found: ${id}`);
+      const tailLines = opts.tail === undefined ? SPAWN_LIMITS.defaultTailLines : Number(opts.tail);
+      if (!Number.isSafeInteger(tailLines) || tailLines < 1 || tailLines > SPAWN_LIMITS.maxTailLines) throw new Error(`--tail must be 1 to ${SPAWN_LIMITS.maxTailLines}`);
+      return console.log(formatSpawnSummary(record, { includeLog: true, tailLines }));
+    }
+    const app = opts.app ? normalizeApp(opts.app) : undefined;
+    if (opts.status && !SPAWN_STATUSES.includes(opts.status)) throw new Error(`--status must be ${SPAWN_STATUSES.join(', ')}`);
+    const records = listSpawns(mailbox.home, { app, status: opts.status });
+    return console.log(records.length ? records.map(item => formatSpawnSummary(item)).join('\n') : 'No spawned sessions found.');
+  }
+  const opts = { reportBack: true };
+  const rest = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') { rest.push(...argv.slice(i + 1)); break; }
+    if (arg === '--no-report') opts.reportBack = false;
+    else if (['--app', '--model', '--effort', '--mode', '--title', '--workdir', '--room', '--as'].includes(arg)) {
+      if (argv[i + 1] === undefined) throw new Error(`Missing value for ${arg}`);
+      opts[arg.slice(2)] = argv[++i];
+    } else if (arg.startsWith('--')) throw new Error(`Unknown option: ${arg}`);
+    else rest.push(arg);
+  }
+  if (!opts.app) throw new Error('--app is required');
+  const prompt = rest.join(' ').trim();
+  if (!prompt) throw new Error('PROMPT is required');
+  const requesterName = opts.as ? safeName(opts.as) : 'human';
+  const room = mailbox.resolveRoom(opts.room ?? envValue('AGENT_CHAT_ROOM'));
+  const { record } = launchSpawn({
+    mailbox,
+    requester: { name: requesterName, sessionId: null, cwd: mailbox.cwd, room },
+    app: opts.app,
+    prompt,
+    title: opts.title,
+    model: opts.model,
+    effort: opts.effort,
+    mode: opts.mode,
+    workdir: opts.workdir,
+    room: room.label,
+    reportBack: opts.reportBack,
+  });
+  return console.log(`Spawned ${record.id} in ${record.app} (status: ${record.status}).\n${formatSpawnSummary(record)}`);
+}
 export async function cli(argv) {
   const [cmd, ...more] = argv;
   if (['install', 'update', 'uninstall', 'doctor'].includes(cmd)) {
@@ -592,7 +707,7 @@ export async function cli(argv) {
   if (process.env.AGENT_CHAT_BROKER_URL && !['--help', '-h', 'help', '--version', '-v'].includes(cmd)) throw new Error('Local mailbox CLI commands are unavailable in broker mode. Use the connected MCP tools; no local fallback was attempted.');
   if (cmd === '--version' || cmd === '-v') return console.log(VERSION);
   if (cmd === undefined || cmd === 'serve') return serve();
-  if (['--help', '-h', 'help'].includes(cmd)) return console.log(`agent-chat ${VERSION}\n\nagent-chat [serve]\nagent-chat broker --token-file PATH [--host HOST] [--port PORT] [--home PATH]\nagent-chat proxy  (requires broker URL, token file, and explicit room)\nagent-chat hook antigravity\nagent-chat log [-f] [-n N] [--room ROOM]\nagent-chat send [--to NAME] [--as NAME] [--room ROOM] TEXT\nagent-chat who [--room ROOM]\nagent-chat set [--summary TEXT] [--status TEXT] [--room ROOM]\nagent-chat rooms\nagent-chat locks\nagent-chat tidy\nagent-chat install --clients codex,claude,opencode [--hooks] [--project PATH] [--dry-run]\nagent-chat update [--project PATH] [--dry-run]\nagent-chat uninstall [--project PATH] [--dry-run]\nagent-chat doctor [--project PATH] [--json]\n\n${SLOT_HELP}\n\nROOM is a task name or directory. Default: current git repo.`);
+  if (['--help', '-h', 'help'].includes(cmd)) return console.log(`agent-chat ${VERSION}\n\nagent-chat [serve]\nagent-chat broker --token-file PATH [--host HOST] [--port PORT] [--home PATH]\nagent-chat proxy  (requires broker URL, token file, and explicit room)\nagent-chat hook antigravity\nagent-chat log [-f] [-n N] [--room ROOM]\nagent-chat send [--to NAME] [--as NAME] [--room ROOM] TEXT\nagent-chat who [--room ROOM]\nagent-chat set [--summary TEXT] [--status TEXT] [--room ROOM]\nagent-chat rooms\nagent-chat locks\nagent-chat tidy\nagent-chat install --clients codex,claude,opencode [--hooks] [--project PATH] [--dry-run]\nagent-chat update [--project PATH] [--dry-run]\nagent-chat uninstall [--project PATH] [--dry-run]\nagent-chat doctor [--project PATH] [--json]\n\n${SPAWN_HELP}\n\n${SLOT_HELP}\n\nROOM is a task name or directory. Default: current git repo.`);
   if (cmd === 'hook') {
     if (more[0] === 'antigravity') {
       const { runAntigravityHookCli } = await import('./hooks/antigravity.mjs');
@@ -601,6 +716,7 @@ export async function cli(argv) {
     throw new Error('Usage: agent-chat hook antigravity');
   }
   if (cmd === 'slots') return slotCli(more);
+  if (cmd === 'spawn' || cmd === 'spawns' || cmd === 'spawn-stop') return spawnCli(cmd, more);
   const { flags, rest } = parseFlags(more);
   const mailbox = createMailbox();
   const room = mailbox.resolveRoom(flags.room ?? envValue('AGENT_CHAT_ROOM'));
