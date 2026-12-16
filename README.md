@@ -109,8 +109,21 @@ Ask each session to use agent-chat and join a shared room, such as `checkout-ref
 | `chat_accept_invite(id)` | Accept and join the invited room in local mode |
 | `chat_lock(lock, note, minutes?)` | Take an exclusive named lock before a shared operation and announce it; fails while another live session holds it |
 | `chat_unlock(lock, note?)` | Release your lock and announce the result |
+| `chat_spawn(app, prompt, title?, model?, effort?, mode?, workdir?, room?, report_back?)` | Spin up a background session in a local app (`antigravity`, `claude`, `codex`, `opencode`) with optional model/effort and default fallbacks |
+| `chat_spawns(spawn_id?, app?, status?, tail_lines?)` | List spawned sessions or inspect one spawn's status, applied model/effort, fallback notes, and log tail |
+| `chat_spawn_stop(spawn_id)` | Stop a running spawned session |
 
 The bundled [skill](skills/agent-chat/SKILL.md) prefers targeted messages and bounded waits. Avoid idle polling, repeated acknowledgements, and unchanged progress chatter. For MCP-only setups, copy those instructions into your project's agent instructions if desired.
+
+### Spawning sessions in another app
+
+In local mode, any connected agent can spin up background sessions in another installed app (`antigravity`, `claude`, `codex`, or `opencode`) with `chat_spawn`, for example having Codex launch several Antigravity workers on separate parts of a plan:
+
+- **Non-blocking**: `chat_spawn` starts a detached worker and returns its `spawn_id` immediately, so a coordinator can fan out multiple sessions in parallel (up to `maxConcurrent`, default `8`, overridable via `AGENT_CHAT_SPAWN_MAX_CONCURRENT` or `~/.config/agent-chat/spawn.json`).
+- **Model & effort with fallback to defaults**: Pass `model` and/or `effort` (or omit / pass `"default"`). If a requested effort or mode is not supported by the target app, or if the app CLI rejects the requested model/effort at startup, `agent-chat` falls back to configured or built-in app defaults and records the fallback reason in `chat_spawns`.
+- **Automatic report-back**: With `report_back: true` (the default), the worker prompt includes the room, `spawn_id`, and requester handle so the worker can join the room and report via `chat_send`. When the process exits, the runner also posts a directed completion or failure report to the requester if the worker has not already sent one containing its `spawn_id`.
+- **Optional config**: `~/.config/agent-chat/spawn.json` (user-owned, non-group/world-writable) can configure `maxConcurrent` and per-app `enabled`, `bin`, `defaultModel`, `defaultEffort`, and `defaultMode`. Binary paths can also be overridden with `AGENT_CHAT_SPAWN_<APP>_BIN`.
+- **CLI**: `agent-chat spawn --app antigravity --model ... --effort ... "Task"`, `agent-chat spawns [--id ID]`, and `agent-chat spawn-stop ID`. Broker mode omits spawn tools.
 
 Messages, inbox hints, and toast titles use the **💬 Agent Chat** label so they stand out from other tool output.
 
