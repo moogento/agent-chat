@@ -330,3 +330,36 @@ test('agent-chat hook antigravity CLI runs PreToolUse cleanly over stdin/stdout'
     overwrite: { Arguments: { conversation_id: 'cli-conv-1', cwd: repoA } },
   });
 });
+
+test('scoped conversations resolve relative rooms against workspace, reconcile late cwd, and release evicted identities', async t => {
+  const { home, repoA, repoB } = fixture(t);
+  const rootPath = path.parse(repoA).root;
+  const mailbox = createMailbox({ home, cwd: rootPath });
+  const server = createServer({ mailbox, output: () => {}, slotTools: false });
+  t.after(() => server.stop());
+
+  await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', clientInfo: { name: 'antigravity', version: '1.0' } } });
+
+  // Relative room path resolves against session.cwd, not server root '/'.
+  const joinedRel = await server.callTool('chat_join', { room: './', name: 'RelWorker', conversation_id: 'rel-conv', cwd: repoA });
+  assert.match(joinedRel, new RegExp(repoA.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  const siblingRel = path.relative(repoA, repoB);
+  const joinedSibling = await server.callTool('chat_join', { room: siblingRel, conversation_id: 'rel-conv', cwd: repoA });
+  assert.match(joinedSibling, new RegExp(repoB.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+
+  // Late workspace context replaces an earlier root-claimed identity.
+  const firstWho = await server.callTool('chat_who', { conversation_id: 'late-cwd-conv' });
+  assert.match(firstWho, new RegExp(`in room ${rootPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  const secondWho = await server.callTool('chat_who', { conversation_id: 'late-cwd-conv', cwd: repoA });
+  assert.match(secondWho, new RegExp(repoA.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(mailbox.listPeers(mailbox.resolveRoom(rootPath)).some(peer => peer.sessionId === conversationSessionId('antigravity', 'late-cwd-conv')), false);
+
+  // Evicting the 257th scoped session releases its mailbox identity.
+  const evictedId = conversationSessionId('antigravity', 'evict-0');
+  await server.callTool('chat_who', { conversation_id: 'evict-0', cwd: repoA });
+  assert.equal(mailbox.listPeers(mailbox.resolveRoom(repoA)).some(peer => peer.sessionId === evictedId), true);
+  for (let i = 1; i <= 258; i++) {
+    await server.callTool('chat_who', { conversation_id: `evict-${i}`, cwd: repoA });
+  }
+  assert.equal(mailbox.listPeers(mailbox.resolveRoom(repoA)).some(peer => peer.sessionId === evictedId), false);
+});
