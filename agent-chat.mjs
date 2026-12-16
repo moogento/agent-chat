@@ -138,6 +138,22 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
     const cwd = rawCwd !== undefined ? resolveScopedCwd(rawCwd) : null;
     return { conversationId, cwd };
   }
+  function releaseSession(candidate) {
+    if (!candidate?.identity) return;
+    let current = candidate.identity;
+    try { current = mailbox.getIdentity ? mailbox.getIdentity(current) : current; } catch { /* releaseIdentity still fences ownership when storage is closing */ }
+    mailbox.releaseIdentity(current);
+    candidate.identity = null;
+  }
+  function resolveSessionRoom(spec, session = defaultSession) {
+    if (typeof spec === 'string' && session.cwd !== mailbox.cwd) {
+      const trimmed = spec.trim();
+      if (trimmed === '.' || trimmed === '..' || /^[.]{1,2}[\\/]/.test(trimmed) || (!path.isAbsolute(trimmed) && /[\\/]/.test(trimmed))) {
+        return mailbox.resolveRoom(path.resolve(session.cwd, trimmed));
+      }
+    }
+    return mailbox.resolveRoom(spec);
+  }
   function sessionFor(context) {
     if (!context.conversationId) {
       if (context.cwd && !defaultSession.identity && isFilesystemRoot(defaultSession.cwd) && !isFilesystemRoot(context.cwd)) {
@@ -151,14 +167,20 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
       sessions.delete(context.conversationId);
       sessions.set(context.conversationId, existing);
       if (context.cwd && !isFilesystemRoot(context.cwd) && (!existing.identity || isFilesystemRoot(existing.cwd))) {
+        const hadRootIdentity = Boolean(existing.identity && isFilesystemRoot(existing.cwd));
         existing.cwd = context.cwd;
         existing.namingRepo = repoSpec ?? sessionRepo(context.cwd);
+        if (hadRootIdentity) releaseSession(existing);
       }
       return existing;
     }
     if (sessions.size >= MAX_SCOPED_SESSIONS) {
       for (const [key, candidate] of sessions) {
-        if (!candidate.waiting) { sessions.delete(key); break; }
+        if (!candidate.waiting) {
+          releaseSession(candidate);
+          sessions.delete(key);
+          break;
+        }
       }
     }
     const scopedCwd = context.cwd ?? mailbox.cwd;
@@ -238,7 +260,7 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
   }
   function join(args, session = defaultSession) {
     const prev = refreshIdentity(session);
-    const room = args.room !== undefined ? mailbox.resolveRoom(args.room) : prev?.room || defaultRoom(session);
+    const room = args.room !== undefined ? resolveSessionRoom(args.room, session) : prev?.room || defaultRoom(session);
     if (args.name !== undefined) safeName(args.name);
     const stored = !prev && session.conversationId ? mailbox.storedIdentity?.(room, session.sessionId) : null;
     const base = args.name !== undefined ? sessionName({ client: state.client, repo: session.namingRepo, title: args.name, sessionId: session.sessionId }) : prev?.name || stored?.name || sessionName({ client: state.client, repo: session.namingRepo, title: nameSpec, sessionId: session.sessionId });
@@ -487,12 +509,7 @@ export function createServer({ mailbox = createMailbox(), output = (obj) => proc
   function stop() {
     for (const controller of activeRequests.values()) controller.abort();
     state.stopped = true;
-    for (const session of [defaultSession, ...sessions.values()]) {
-      let current = session.identity;
-      try { current = mailbox.getIdentity ? mailbox.getIdentity(current) : current; } catch { /* releaseIdentity still fences ownership when storage is closing */ }
-      mailbox.releaseIdentity(current);
-      session.identity = null;
-    }
+    for (const session of [defaultSession, ...sessions.values()]) releaseSession(session);
     sessions.clear();
     return Promise.allSettled(activeSlotTasks);
   }
