@@ -767,3 +767,47 @@ test('tools declare MCP annotations: lookups are read-only, chat_read consumes, 
   await legacy.server.handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   assert.ok(legacy.responses.find(response => response.id === 2).result.tools.every(tool => tool.annotations === undefined));
 });
+
+test('chat_send and CLI send support directed cleanup and archive options', async t => {
+  const { home, mailbox } = fixture(t);
+  const lead = serverFor(t, mailbox, { sessionId: 'lead-session', roomSpec: 'cleanup-room', nameSpec: 'lead' });
+  const worker = serverFor(t, mailbox, { sessionId: 'worker-session', roomSpec: 'cleanup-room', nameSpec: 'worker' });
+  for (const item of [lead, worker]) await item.server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'codex' } } });
+  const workerName = worker.server.state.identity.name;
+
+  // Broadcast or missing recipient must reject cleanup/archive options.
+  await assert.rejects(lead.server.callTool('chat_send', { cleanup: true }), /directed recipient/);
+  await assert.rejects(lead.server.callTool('chat_send', { to: 'all', archive: true }), /directed recipient/);
+  // Missing text without cleanup/archive still fails validation.
+  await lead.server.handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'chat_send', arguments: { to: workerName } } });
+  assert.equal(lead.responses.at(-1).error.code, -32602);
+  // Explicit empty text still fails even with cleanup/archive.
+  await assert.rejects(lead.server.callTool('chat_send', { to: workerName, text: '', cleanup: true }), /text is required/);
+
+  // Directed send with default text when text is omitted.
+  const sentDefault = await lead.server.callTool('chat_send', { to: workerName, cleanup: true, archive: true });
+  assert.match(sentDefault, /\(requested: cleanup, archive\)/);
+
+  // Directed send with custom text, single flag, and await_reply_minutes.
+  const sentCustom = await lead.server.callTool('chat_send', { to: workerName, text: 'PR merged, release slot', cleanup: true, await_reply_minutes: 5 });
+  assert.match(sentCustom, /\(requested: cleanup\)/);
+  assert.match(sentCustom, /Watching for a reply/);
+
+  const received = await worker.server.callTool('chat_read');
+  assert.match(received, /\[CLEANUP, ARCHIVE\]: Please clean up and archive this session\./);
+  assert.match(received, /\[CLEANUP\]: PR merged, release slot/);
+
+  // CLI send supports --cleanup and --archive and rejects broadcast.
+  const cli = fileURLToPath(new URL('../agent-chat.mjs', import.meta.url));
+  const env = { ...process.env, AGENT_CHAT_HOME: home };
+  const badCli = spawnSync(process.execPath, [cli, 'send', '--room', 'cleanup-room', '--cleanup'], { env, encoding: 'utf8' });
+  assert.notEqual(badCli.status, 0);
+  assert.match(badCli.stderr, /require --to NAME/);
+
+  const okCli = spawnSync(process.execPath, [cli, 'send', '--room', 'cleanup-room', '--to', workerName, '--as', 'human', '--cleanup', '--archive'], { env, encoding: 'utf8' });
+  assert.equal(okCli.status, 0, okCli.stderr || okCli.stdout);
+  assert.match(okCli.stdout, /\(requested: cleanup, archive\)/);
+
+  const fromCli = await worker.server.callTool('chat_read');
+  assert.match(fromCli, /\[CLEANUP, ARCHIVE\]: Please clean up and archive this session\./);
+});

@@ -499,3 +499,70 @@ test('spawned workers do not inherit parent AGENT_CHAT_SESSION or AGENT_CHAT_SES
   assert.equal(parsed.sessionId, null);
   assert.equal(parsed.spawnId, record.id);
 });
+
+test('chat_spawn and CLI spawn support cleanup and archive lifecycle options', async () => {
+  const base = mktemp();
+  const home = path.join(base, 'mailbox');
+  const workdir = path.join(base, 'repo');
+  fs.mkdirSync(workdir, { recursive: true });
+
+  const echoPromptBin = makeFakeBin(base, 'echo-prompt-agy', `
+    const idx = process.argv.indexOf('-p');
+    process.stdout.write((idx >= 0 ? process.argv[idx + 1] : '') + '\\n');
+  `);
+
+  const mailbox = createMailbox({ home, cwd: workdir });
+  const server = createServer({ mailbox, output: () => {}, sessionId: 'spawn-lifecycle-lead', roomSpec: 'lifecycle-room', nameSpec: 'lead', slotTools: false });
+  await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'codex' } } });
+
+  const prevBin = process.env.AGENT_CHAT_SPAWN_ANTIGRAVITY_BIN;
+  process.env.AGENT_CHAT_SPAWN_ANTIGRAVITY_BIN = echoPromptBin;
+  try {
+    const out = await server.callTool('chat_spawn', {
+      app: 'antigravity',
+      prompt: 'Run final verification',
+      title: 'verifier',
+      cleanup: true,
+      archive: true,
+    });
+    assert.match(out, /lifecycle: cleanup, archive/);
+    const match = out.match(/Spawned (spawn-[a-z0-9-]+) in antigravity/);
+    assert.ok(match, out);
+
+    const done = await waitFor(() => {
+      const r = readSpawnRecord(home, match[1]);
+      return r && r.status === 'completed' ? r : null;
+    });
+    assert.equal(done.cleanup, true);
+    assert.equal(done.archive, true);
+    assert.match(done.effectivePrompt, /end-of-task cleanup/);
+    assert.match(done.effectivePrompt, /ConversationService\/UpdateConversation/);
+  } finally {
+    if (prevBin === undefined) delete process.env.AGENT_CHAT_SPAWN_ANTIGRAVITY_BIN;
+    else process.env.AGENT_CHAT_SPAWN_ANTIGRAVITY_BIN = prevBin;
+    await server.stop();
+  }
+
+  const env = {
+    ...process.env,
+    AGENT_CHAT_HOME: home,
+    AGENT_CHAT_ROOM: 'lifecycle-room',
+    AGENT_CHAT_SPAWN_ANTIGRAVITY_BIN: echoPromptBin,
+  };
+  const cliLaunched = spawnSync(process.execPath, [cliPath, 'spawn', '--app', 'antigravity', '--no-report', '--cleanup', '--archive', 'Wrap up task'], {
+    cwd: workdir,
+    env,
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  assert.equal(cliLaunched.status, 0, cliLaunched.stderr || cliLaunched.stdout);
+  assert.match(cliLaunched.stdout, /lifecycle: cleanup, archive/);
+  const cliMatch = cliLaunched.stdout.match(/Spawned (spawn-[a-z0-9-]+) in antigravity/);
+  assert.ok(cliMatch, cliLaunched.stdout);
+  const cliRecord = readSpawnRecord(home, cliMatch[1]);
+  assert.equal(cliRecord.reportBack, false);
+  assert.equal(cliRecord.cleanup, true);
+  assert.equal(cliRecord.archive, true);
+  assert.match(cliRecord.effectivePrompt, /end-of-task cleanup/);
+  assert.match(cliRecord.effectivePrompt, /archive this conversation/);
+});
